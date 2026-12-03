@@ -52,6 +52,16 @@ class ActorHighlightTests(unittest.TestCase):
 
 
 class ActorStitchTests(unittest.TestCase):
+    def test_ownership_points_stay_in_thin_and_holed_faces(self):
+        from shapely.geometry import Point, Polygon, box
+        from verdflow.geospatial_worker.actor_footprints import _ownership_points
+
+        for part, count in [(box(0, 0, 1, 1), 1), (box(0, 0, 1, 900), 3),
+                            (Polygon([(0,0),(90,0),(90,90),(0,90)], [[(5,5),(85,5),(85,85),(5,85)]]), 3)]:
+            points = list(_ownership_points(part))
+            self.assertEqual(len(set(points)), count)
+            self.assertTrue(all(part.contains(Point(xy)) for xy in points))
+
     def test_stitch_only_edge_connected_parts_matches_global_union(self):
         import numpy as np
         from shapely import union_all
@@ -172,7 +182,7 @@ class ActorCaptureTests(unittest.TestCase):
         self.assertFalse(path.parents[1].exists())
         self.reserve([[0, 0, 1]], owner)
 
-    def capture(self, points, mask_at, *, owner=None, expected_status=200, **options):
+    def capture(self, points, mask_at, *, owner=None, expected_status=200, reviewer=None, **options):
         try:
             import numpy as np
             import rasterio
@@ -216,6 +226,10 @@ class ActorCaptureTests(unittest.TestCase):
                     self.assertFalse(path.parent.exists())
         self.assertFalse(list(root.rglob("*.png")))
         status, result, _ = self.post(self.path + "/resolve", body, owner)
+        while status == 200 and "review" in result:
+            page = result["review"]
+            reply = reviewer(page) if reviewer else {"start": page["start"], "rejected": []}
+            status, result, _ = self.post(self.path + "/resolve", {**body, "review": reply}, owner)
         self.assertEqual(status, expected_status, result)
         self.assertFalse(root.exists())
         return orders, result
@@ -275,8 +289,8 @@ class ActorCaptureTests(unittest.TestCase):
             return tuple((x + radius * math.cos(i * math.tau / size), cy + radius * math.sin(i * math.tau / size))
                          for i in range(size))
 
-        first = ActorFootprint((0,), ring(cx, 20, 120001), (ring(cx, 5, 10001),))
-        second = ActorFootprint((0,), ring(cx + 60, 20, 120001), ())
+        first = ActorFootprint((0,), ring(cx, 20, 120001), (ring(cx, 5, 10001),), ((cx + 10, cy),))
+        second = ActorFootprint((0,), ring(cx + 60, 20, 120001), (), ((cx + 60, cy),))
         with patch.object(ActorFootprintTiles, "finish", return_value=([first, second], [], [])):
             _, result = self.capture([[cx, cy, 8]], lambda x, y, _frame:
                                      (abs(x - cx) < 20) & (abs(y - cy) < 20),
@@ -315,6 +329,30 @@ class ActorCaptureTests(unittest.TestCase):
             {"points": [[0, 0, 8], [0, 1, 8]], "bounds": [[-5, -5, 7], [5, 5, 10]]},
         ):
             self.assertEqual(self.post(self.path, {**request, "scope": "actor"}, owner)[0], 400)
+
+    def test_review_pages_filter_before_draft_registration_and_reject_bad_offsets(self):
+        owner = self.client()
+        options = dict(owner=owner, scope="actor", bounds=[[-40,-2,0],[40,2,10]])
+        starts = []
+
+        def review(page):
+            starts.append(page["start"])
+            self.assertLessEqual(sum(map(len, page["points"])), 3)
+            return {"start": page["start"], "rejected": [i for i, group in enumerate(page["points"]) if group[0][0] < 0]}
+
+        def mask(x, y, frame):
+            return (abs(x) < 32) & ((x % 10) < 1) & (abs(y) < 1)
+        with patch("verdflow.dts_live_connector.actor_capture._REVIEW_RAYS", 3):
+            _, result = self.capture([[0,0,8]], mask, reviewer=review, **options)
+        self.assertEqual(starts, [0,3,6])
+        regions = self.geometry(result["dataset_id"], 0, owner)[1]["regions"]
+        self.assertEqual(len(regions), 4)
+        self.assertTrue(all(r["bbox"][0] >= 0 for r in regions))
+        _, empty = self.capture([[0,0,8]], mask, reviewer=lambda p: {
+            "start":p["start"], "rejected":list(range(len(p["points"])))}, **options)
+        self.assertEqual(empty, {"dataset_id":None, "region_count":0})
+        self.capture([[0,0,8]], mask, reviewer=lambda p: {"start":0, "rejected":[len(p["points"])]},
+                     expected_status=400, **options)
 
     def test_drawn_range_skips_tiles_outside_concave_shape_and_preserves_holes(self):
         from shapely.geometry import Polygon

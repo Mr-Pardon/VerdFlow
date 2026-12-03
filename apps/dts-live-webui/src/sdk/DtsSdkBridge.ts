@@ -8,7 +8,7 @@ import { samplingWindows, intersectionRows } from "./elevation";
 import { DtsXmlImport, XmlImportCancelled } from "./xmlImport";
 import { readCameraPose, type CameraPose } from "./camera";
 import { reserveActorCapture, resolveActorCapture, discardActorCapture, nextActorCaptureTile, actorCaptureFrameReady, type ActorCaptureFrame } from "../api";
-import { actorPick, ensureActorPickActive, type ActorPick } from "./actorPicking";
+import { actorPick, ensureActorPickActive, rejectedActorFaces, type ActorPick } from "./actorPicking";
 import { RegionHitIndex, type HitBox } from "./regionHitIndex";
 import { brushScreenSamples, brushFootprint, brushIntersectsRings } from "../shared/brushFootprint";
 
@@ -75,6 +75,8 @@ export class DtsSdkBridge {
   private actorHighlightRevision = 0;
   private actorHighlightQueue = Promise.resolve();
   private actorCaptureId: string | null = null;
+  private actorSceneGeneration = 0;
+  private restoreActorLighting: (() => Promise<void>) | null = null;
 
   constructor(private readonly callbacks: DtsSdkCallbacks) {
     this.xmlImport = new DtsXmlImport(message => this.callbacks.onActivity(message));
@@ -311,6 +313,8 @@ export class DtsSdkBridge {
 
   releaseActorCapture() {
     this.actorHighlightRevision++;
+    // pagehide cannot wait for the capture loop to unwind; dispatch restoration now.
+    void this.restoreActorLighting?.().catch(() => undefined);
     void this.clearActorRangePreview().catch(() => undefined);
     if (this.actorHighlight) {
       try { this.api?.tileLayer?.stopHighlightActors?.(this.actorHighlight, () => undefined); }
@@ -320,8 +324,8 @@ export class DtsSdkBridge {
     if (this.actorCaptureId) void discardActorCapture(this.actorCaptureId).catch(() => undefined);
   }
 
-  private async requestActor(action: string, call: (callback?: (value: unknown) => void) => unknown, timeout = 18000) {
-    let raw = await this.requestSdk(call, `${action}超时`, timeout, "actor");
+  private async requestActor(action: string, call: (callback?: (value: unknown) => void) => unknown, timeout = 18000, kind: "actor" | "actor-query" = "actor") {
+    let raw = await this.requestSdk(call, `${action}超时`, timeout, kind);
     if (typeof raw === "string") {
       try { raw = JSON.parse(raw); } catch { /* The embedded bridge can acknowledge without a result. */ }
     }
@@ -333,21 +337,69 @@ export class DtsSdkBridge {
     return asRecord(raw)?.data ?? raw;
   }
 
+  private async withDarkActorCapture(ensureActive: () => void, sample: () => Promise<void>) {
+    const weather = this.api?.weather;
+    if (!weather?.getParams || !weather.setDarkMode) throw new Error("当前 DTS Explorer 不支持读取或切换采集所需的暗黑模式。");
+    const scene = this.actorSceneGeneration;
+    const read = async () => {
+      const params = await this.requestActor("DTS 读取暗黑模式", cb => weather.getParams!(cb), 2500, "actor-query");
+      const mode = asRecord(params)?.darkMode;
+      if (mode === 1 || mode === true) return true;
+      if (mode === 0 || mode === false) return false;
+      throw new Error("未读到 DTS 暗黑模式状态，未开始构件采集。");
+    };
+    const set = async (enabled: boolean) => {
+      await this.requestActor("DTS 切换暗黑模式", cb => weather.setDarkMode!(enabled, cb), 2500);
+      // An acknowledgement is not proof that the renderer applied the change.
+      for (let i = 0; i < 6; i++) {
+        if (scene !== this.actorSceneGeneration || this.disposed) throw new Error("采集场景已关闭或切换。");
+        if (enabled) ensureActive();
+        if (await read() === enabled) return;
+        await new Promise(resolve => window.setTimeout(resolve, 100));
+      }
+      throw new Error("DTS 未确认暗黑模式切换。");
+    };
+    ensureActive();
+    const alreadyDark = await read();
+    ensureActive();
+    if (alreadyDark) return sample();
+
+    let restoring: Promise<void> | undefined;
+    const restore = () => restoring ??= set(false).catch(() => {
+      throw new Error("未能确认 DTS 场景已恢复，请检查暗黑模式。");
+    });
+    // Register before dispatch: even a timed-out setter may have changed Explorer.
+    this.restoreActorLighting = restore;
+    try {
+      await set(true);
+      ensureActive();
+      await sample();
+    } finally {
+      if (this.restoreActorLighting === restore) {
+        try { await restore(); }
+        finally { if (this.restoreActorLighting === restore) this.restoreActorLighting = null; }
+      }
+    }
+  }
+
   async extractActor(pick: ActorPick, signal: AbortSignal, clip?: LiveRegion["coordinates"]) {
     const api = this.api;
     const camera = api?.camera;
     const tiles = api?.tileLayer;
-    if (!api || !camera?.exportOrthoImage || !tiles?.getActorInfo || !tiles.highlightActorsWithColor || !tiles.stopHighlightActors) {
+    const tools = api?.tools;
+    if (!api || !tools?.linesIntersect || !camera?.exportOrthoImage || !tiles?.getActorInfo || !tiles.highlightActorsWithColor || !tiles.stopHighlightActors) {
       throw new Error("当前 DTS Explorer 不支持绿地拾取。");
     }
+    const scene = this.actorSceneGeneration;
     const ensure = () => {
       if (this.disposed) throw new Error("DTS Explorer SDK 已关闭");
+      if (scene !== this.actorSceneGeneration) throw new Error("构件采集期间已切换场景。");
       ensureActorPickActive(signal);
     };
     const request = this.requestActor.bind(this);
     ensure();
     const target = { id: pick.layer, objectIds: [pick.actor] };
-    const data = await request("DTS 读取构件范围", callback => tiles.getActorInfo!(target, callback), 2500);
+    const data = await request("DTS 读取构件范围", callback => tiles.getActorInfo!(target, callback), 2500, "actor-query");
     const info = asRecord(Array.isArray(data) ? data[0] : data);
     const min = terrainPoint(info?.boundsMin), max = terrainPoint(info?.boundsMax);
     if (!min || !max || min.some((n, i) => n > max[i]!)) {
@@ -378,31 +430,49 @@ export class DtsSdkBridge {
       }
     };
     try {
-      try {
-        for (const [frame, color] of [["magenta", [1, 0, 1, 1]], ["cyan", [0, 1, 1, 1]]] as const) {
-          ensure();
-          this.actorHighlight = target;
-          await request("DTS 构件高亮", callback =>
-            tiles.highlightActorsWithColor!([{ ...target, color: [...color], bWireframe: false }], callback));
-          await waitForStyle();
-          await collect(frame);
+      await this.withDarkActorCapture(ensure, async () => {
+        try {
+          for (const [frame, color] of [["magenta", [1, 0, 1, 1]], ["cyan", [0, 1, 1, 1]]] as const) {
+            ensure();
+            this.actorHighlight = target;
+            await request("DTS 构件高亮", callback =>
+              tiles.highlightActorsWithColor!([{ ...target, color: [...color], bWireframe: false }], callback));
+            await waitForStyle();
+            await collect(frame);
+          }
+        } finally {
+          if (this.actorHighlight === target) {
+            if (!this.disposed && scene === this.actorSceneGeneration) await request("DTS 取消构件高亮", callback => tiles.stopHighlightActors!(target, callback));
+            this.actorHighlight = null;
+          }
         }
-      } finally {
-        if (this.actorHighlight === target) {
-          if (!this.disposed) await request("DTS 取消构件高亮", callback => tiles.stopHighlightActors!(target, callback));
-          this.actorHighlight = null;
-        }
-      }
-      await waitForStyle();
-      await collect("normal");
+        await waitForStyle();
+        await collect("normal");
+      });
       ensure();
-      const result = await resolveActorCapture(capture);
-      ensure();
-      return result;
+      return await this.resolveActorOwnership(capture, pick, tools, min[2], max[2], ensure);
     } finally {
       this.actorCaptureId = null;
       await discardActorCapture(capture).catch(() => undefined);
     }
+  }
+
+  private async resolveActorOwnership(capture: string, pick: ActorPick, tools: NonNullable<DtsApi["tools"]>,
+    low: number, high: number, ensure: () => void) {
+    let result = await resolveActorCapture(capture);
+    ensure();
+    while ("review" in result) {
+      const { start, points } = result.review;
+      const lines = points.flat().map(([x, y]) => ({
+        start: [x, y, high + 1000], end: [x, y, low - 1000],
+      }));
+      const hits = await this.requestActor("DTS 构件归属复核", cb => tools.linesIntersect(lines, true, true, cb), 18000, "actor-query");
+      ensure();
+      const rejected = rejectedActorFaces(hits, points, pick);
+      result = await resolveActorCapture(capture, { start, rejected });
+      ensure();
+    }
+    return result;
   }
 
   showRegion(region: LiveGeometry) {
@@ -571,6 +641,8 @@ export class DtsSdkBridge {
     if (this.xmlImport.consume(event)) return;
     const document = asRecord(event);
     if (document?.eventtype === "LoadProjectFinished") {
+      this.actorSceneGeneration++;
+      this.restoreActorLighting = null;
       this.actorSceneChanged?.();
       this.resetRegionBrush?.();
       this.stopRegionBrush();
@@ -583,10 +655,11 @@ export class DtsSdkBridge {
       }
       let regionId = ["Polygon", "Polyline"].includes(document.Type as string) && typeof document.Id === "string"
         ? this.previewRegions.get(document.Id) : undefined;
+      const hiddenPolygon = regionId && document.Type === "Polygon" && !this.visiblePreviewIds.has(regionId);
       if (regionId && !this.visiblePreviewIds.has(regionId)) regionId = undefined;
       // OnTerrain polygons may be picked as the underlying terrain in Explorer.
       // Never reinterpret a click on somebody else's Polygon as our selection.
-      if (!regionId && document.Type === "TileLayer") {
+      if (!regionId && (document.Type === "TileLayer" || hiddenPolygon)) {
         const point = terrainPoint(document.MouseClickPoint);
         if (point) regionId = this.regionAtTerrainPoint(point);
       }
@@ -650,9 +723,11 @@ export class DtsSdkBridge {
   }
 
   private regionAtTerrainPoint([x, y]: [number, number, number]): string | undefined {
-    return this.getRegionHitIndex().pick(x, y, regionId => {
-      if (!this.visiblePreviewIds.has(regionId)) return false;
+    const index = this.getRegionHitIndex();
+    const hit = (regionId: string, visible: boolean) => {
+      if (this.visiblePreviewIds.has(regionId) !== visible) return false;
       const isLine = this.previewKinds.get(regionId) === "polyline";
+      if (isLine && !visible) return false;
       const shape = this.previewShapes.get(regionId);
       if (!shape?.path) return false;
       const [minX, minY] = shape.bbox as [number, number];
@@ -663,7 +738,8 @@ export class DtsSdkBridge {
         return this.pickContext.isPointInStroke(shape.path, x - minX, y - minY);
       }
       return this.pickContext.isPointInPath(shape.path, x - minX, y - minY, "evenodd");
-    });
+    };
+    return index.pick(x, y, id => hit(id, true)) ?? index.pick(x, y, id => hit(id, false));
   }
 
   private async sampleElevation(command: LiveCommand) {
@@ -809,11 +885,17 @@ export class DtsSdkBridge {
       try {
         const callback = (value: unknown) => { this.completePendingRequest(index, value); };
         const result = invoke(this.api?.isCalledInCEF ? undefined : callback);
-        if (isPromise(result)) {
-          void result.then(value => {
-            if (value != null || (kind === "actor" && this.api?.isCalledInCEF)) callback(value);
-          }, error => this.failPendingRequest(index, readableError(error)));
-        } else if (result != null) callback(result);
+        const returned = (value: unknown) => {
+          if (kind === "actor-query" && this.api?.isCalledInCEF) {
+            // Some CEF builds acknowledge dispatch first and send the data via tick_next.
+            let ack = value;
+            if (typeof ack === "string") { try { ack = JSON.parse(ack); } catch { /* Not a JSON reply. */ } }
+            if (ack == null || asRecord(ack)?.accepted === true && Object.keys(asRecord(ack)!).length === 1) return;
+          }
+          if (value != null || (kind === "actor" && this.api?.isCalledInCEF)) callback(value);
+        };
+        if (isPromise(result)) void result.then(returned, error => this.failPendingRequest(index, readableError(error)));
+        else if (result != null) returned(result);
       } catch (error) {
         this.failPendingRequest(index, readableError(error));
       }

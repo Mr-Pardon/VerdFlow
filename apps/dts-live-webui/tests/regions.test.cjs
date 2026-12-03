@@ -9,6 +9,27 @@ function region(id) {
     coordinates: [[0, 0, 0], [10, 0, 0], [10, 10, 0], [0, 10, 0]] };
 }
 
+test('locating a hidden polygon leaves it hidden; checking it restores its existing preview', async () => {
+  const f = fixture();
+  try {
+    f.model.addDrawnRegion(region('area'));
+    const [area] = f.model.regions.value;
+    await f.model.setRegionEnabled(area, false);
+    await f.model.toggleRegionPreview(area);
+    await f.model.revealRegion('area');
+    assert.equal(f.model.focusedRegionId.value, 'area');
+    assert.equal(area.visible, false);
+    assert.equal(area.enabled, false);
+    area.dataset_id = 'cached';
+    f.sdk.hasRegion = () => true;
+    f.api.regionGeometryPage = () => assert.fail('cached hidden preview must not reload geometry');
+    await f.model.setRegionEnabled(area, true);
+    assert.equal(area.visible, true);
+    assert.equal(area.enabled, true);
+    assert.deepEqual(f.calls.shown, ['area', 'area']);
+  } finally { f.dispose(); }
+});
+
 function fixture({ manualYield = false } = {}) {
   const disposed = [], yields = [];
   const calls = { shown: [], hidden: [], removed: [], appearance: [], drawing: 0, cancelled: 0 };

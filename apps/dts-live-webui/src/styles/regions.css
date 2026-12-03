@@ -63,6 +63,13 @@
   font-weight: 600;
 }
 .region-brush-notice-label.is-excluding { color: #ffb6a5; border-color: #845e58; }
+.region-brush-notice-label.role-notice {
+  width: max-content;
+  max-width: min(440px, calc(100vw - 32px));
+  padding: 8px 12px;
+  overflow-wrap: anywhere;
+}
+.role-notice svg { flex: none; }
 .region-brush-hotzone {
   position: fixed;
   z-index: 2147483001;

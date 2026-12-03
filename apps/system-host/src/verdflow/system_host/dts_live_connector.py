@@ -558,12 +558,14 @@ class DtsLiveTrustedSessionPort:
         generation_token: int,
         export_id: str,
         xml_path: str,
+        missing_role_names: tuple[str, ...] = (),
     ) -> DtsLiveCommand:
         return self._session().request_delivery(
             operation_id=operation_id,
             generation_token=generation_token,
             export_id=export_id,
             xml_path=xml_path,
+            missing_role_names=missing_role_names,
         )
 
     def wait_for_delivery(

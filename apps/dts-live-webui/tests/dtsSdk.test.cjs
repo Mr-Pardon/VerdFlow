@@ -4,10 +4,11 @@ const path = require('node:path');
 const { webcrypto } = require('node:crypto');
 const { createModuleLoader } = require('./helpers/load-typescript.cjs');
 
-async function fixture({ cef = true, miss = false, timeout = false, containsPoint = false, transformResponse } = {}) {
+async function fixture({ cef = true, miss = false, timeout = false, containsPoint = false, transformResponse, darkMode = 0 } = {}) {
   const calls = { pickMasks: [], camera: [], cameraReads: [], restoredCamera: [], sequence: [], lines: [], polygons: [], paths: [], drawnPaths: [], drawParameters: [], shown: [], hidden: [], deleted: [], elevation: [], chunks: [], clicked: [], delivery: [], regions: [], errors: [], activity: [] };
   let events;
   let instance;
+  calls.lighting = [];
   const window = {
     ue: { internal: {} },
     innerWidth: 800, innerHeight: 600,
@@ -19,6 +20,18 @@ async function fixture({ cef = true, miss = false, timeout = false, containsPoin
     callbackIndex = 0;
     constructor(_, callbacks) { events = callbacks; instance = this; queueMicrotask(callbacks.onReady); }
     settings = { setMousePickMask: mask => { calls.pickMasks.push(mask); } };
+    weather = {
+      getParams: callback => {
+        const response = { callbackIndex: ++this.callbackIndex, result:0, darkMode };
+        setTimeout(() => cef ? window.tick_next(response) : callback(response), 0);
+        if (cef) return Promise.resolve('{"accepted":true}');
+      },
+      setDarkMode: async enabled => {
+        darkMode = Number(enabled);
+        calls.lighting.push(enabled);
+        return { callbackIndex: ++this.callbackIndex, result:0 };
+      },
+    };
     onConnectionMessage = raw => {
       const event = JSON.parse(raw);
       if (event.eventtype === 'LeftMouseButtonClick' && !(calls.pickMasks.at(-1) & 1)) return;
@@ -242,6 +255,7 @@ test('Actor extraction uses scoped CEF callbacks and always clears its highlight
   f.api.discardActorCapture = async id => { activity.push('discard-' + id); };
   await assert.rejects(f.bridge.extractActor({ layer: 'terrain', actor: '47', point: [2, 3, 4] }, { aborted: false }), /正交出图失败/);
   assert.deepEqual(activity, ['47', 'magenta-0.png', '47', 'cyan-0.png', 'clear-47', 'discard-capture']);
+  assert.deepEqual(f.calls.lighting, [true, false]);
   f.bridge.dispose();
 });
 
@@ -332,6 +346,7 @@ test('all tiles share one change per color and wait for completed PNGs in CEF', 
   const activity = [];
   f.instance.camera.exportOrthoImage = async filename => {
     f.instance.callbackIndex++;
+    assert.equal(f.calls.lighting.at(-1), true);
     activity.push(filename);
   };
   f.instance.tileLayer = {
@@ -358,7 +373,10 @@ test('all tiles share one change per color and wait for completed PNGs in CEF', 
     if (first) { first = false; return { ready: false }; }
     return { ready: true };
   };
-  f.api.resolveActorCapture = async () => ({ dataset_id:'actor-draft', region_count:2 });
+  f.api.resolveActorCapture = async () => {
+    assert.deepEqual(f.calls.lighting, [true, false]);
+    return { dataset_id:'actor-draft', region_count:2 };
+  };
   f.api.discardActorCapture = async () => { activity.push('discard'); };
   const draft = await f.bridge.extractActor({ layer: 'terrain', actor: '47', point: [2, 3, 4] }, { aborted: false }, range.coordinates);
   assert.deepEqual(draft, { dataset_id:'actor-draft', region_count:2 });
@@ -390,7 +408,123 @@ test('cancellation between tiles restores the construct and discards the files',
   f.api.discardActorCapture = async () => { activity.push('discard'); };
   await assert.rejects(f.bridge.extractActor({ layer: 'terrain', actor: '47', point: [2, 3, 4] }, signal), /拾取已取消/);
   assert.deepEqual(activity, ['highlight', 'magenta-0.png', 'clear', 'discard']);
+  assert.deepEqual(f.calls.lighting, [true, false]);
   f.bridge.dispose();
+});
+
+function prepareLightingCapture(f) {
+  const frames = [];
+  let discarded = 0, resolved = 0;
+  const ok = () => ({ callbackIndex: ++f.instance.callbackIndex, result:0 });
+  f.instance.tileLayer = { getActorInfo:mockActorBounds(f), highlightActorsWithColor:ok, stopHighlightActors:ok };
+  f.instance.camera.exportOrthoImage = file => { frames.push(file); return ok(); };
+  f.api.reserveActorCapture = async () => ({ capture_id:'capture' });
+  mockActorTiles(f, 1);
+  f.api.actorCaptureFrameReady = async () => ({ ready:true });
+  f.api.discardActorCapture = async () => { discarded++; };
+  f.api.resolveActorCapture = async () => { resolved++; return { dataset_id:'a', region_count:1 }; };
+  return { frames, discarded:() => discarded, resolved:() => resolved,
+    run:(signal = { aborted:false }) => f.bridge.extractActor({ layer:'terrain', actor:'47', point:[2,3,4] }, signal) };
+}
+
+test('an already dark scene is sampled without writing any weather settings', async () => {
+  const f = await fixture({ darkMode:1, cef:false });
+  const capture = prepareLightingCapture(f);
+  try {
+    await capture.run();
+    assert.deepEqual(capture.frames, ['magenta-0.png', 'cyan-0.png', 'normal-0.png']);
+    assert.deepEqual(f.calls.lighting, []);
+  } finally { f.bridge.dispose(); }
+});
+
+test('Actor ownership review uses one precise batch and rejects only uniformly identified other actors', async () => {
+  const f = await fixture({darkMode:1});
+  const capture = prepareLightingCapture(f);
+  const calls = [];
+  const groups = [[[1,2]], [[3,2],[4,2],[5,2]], [[6,2],[7,2]], [[8,2]], [[9,2]], [[10,2]]];
+  const target = {Type:'TileLayer', Id:'terrain', ObjectID:47, LineIntersectPoint:[0,0,0]};
+  const other = {...target, ObjectID:'road'};
+  f.instance.tools.linesIntersect = (lines, precise, details) => {
+    calls.push(lines.length);
+    assert.ok(precise && details);
+    assert.deepEqual(Array.from(lines, l=>l.start[0]), [1,3,4,5,6,7,8,9,10]);
+    assert.ok(lines.every(l=>l.start[2]>7 && l.end[2]<1));
+    const response = {callbackIndex:++f.instance.callbackIndex,result:0,intersects:[
+      other, other,target,other, other,null, {...target,Id:'other-layer'}, {...other,LineIntersectPoint:null}, {...other,Type:'Polygon'}]};
+    setTimeout(()=>f.window.tick_next(response),0);
+    return Promise.resolve('{"accepted":true}');
+  };
+  f.api.resolveActorCapture = async (_id, verdict) => {
+    if (!verdict) return {review:{start:0,points:groups}};
+    assert.deepEqual(JSON.parse(JSON.stringify(verdict)), {start:0,rejected:[0,3]});
+    return {dataset_id:'verified', region_count:4};
+  };
+  try {
+    assert.equal((await capture.run()).region_count,4);
+    assert.deepEqual(calls,[9]);
+    assert.deepEqual(f.calls.camera,[]);
+  } finally { f.bridge.dispose(); }
+});
+
+test('no result is registered after a mismatched ownership reply, scene switch or cancellation during review', async () => {
+  for (const failure of ['mismatch','switch','cancel']) {
+    const f = await fixture({darkMode:1});
+    const capture = prepareLightingCapture(f);
+    const signal = { aborted:false };
+    let reviews = 0;
+    f.api.resolveActorCapture = async () => { reviews++; return {review:{start:0,points:[[[1,2]],[[2,3]]]}}; };
+    f.instance.tools.linesIntersect = () => {
+      if (failure === 'switch') f.events.onEvent({ eventtype:'LoadProjectFinished' });
+      if (failure === 'cancel') signal.aborted = true;
+      return {callbackIndex:++f.instance.callbackIndex,result:0,intersects:[]};
+    };
+    try {
+      await assert.rejects(capture.run(signal), {mismatch:/采样数量不符/, switch:/切换场景/, cancel:/取消/}[failure]);
+      assert.equal(reviews,1);
+      assert.equal(capture.discarded(),1);
+    } finally { f.bridge.dispose(); }
+  }
+});
+
+test('unknown initial lighting does not change the scene or generate geometry', async () => {
+  const f = await fixture({ darkMode:null });
+  const capture = prepareLightingCapture(f);
+  try {
+    await assert.rejects(capture.run(), /未读到 DTS 暗黑模式状态/);
+    assert.deepEqual(f.calls.lighting, []);
+    assert.equal(capture.frames.length, 0);
+    assert.equal(capture.resolved(), 0);
+    assert.equal(capture.discarded(), 1);
+  } finally { f.bridge.dispose(); }
+});
+
+test('a dark-mode acknowledgement without a state change is not enough to start capture', async () => {
+  const f = await fixture();
+  const capture = prepareLightingCapture(f);
+  f.instance.weather.setDarkMode = enabled => { f.calls.lighting.push(enabled); return { callbackIndex:++f.instance.callbackIndex, result:0 }; };
+  try {
+    await assert.rejects(capture.run(), /未确认暗黑模式切换/);
+    assert.deepEqual(f.calls.lighting, [true,false]);
+    assert.equal(capture.frames.length, 0);
+    assert.equal(capture.resolved(), 0);
+    assert.equal(capture.discarded(), 1);
+  } finally { f.bridge.dispose(); }
+});
+
+test('capture never restores the previous project lighting into a newly loaded scene', async () => {
+  const f = await fixture();
+  const capture = prepareLightingCapture(f);
+  f.api.actorCaptureFrameReady = async () => {
+    await f.events.onEvent({ eventtype:'LoadProjectFinished' });
+    return { ready:true };
+  };
+  try {
+    await assert.rejects(capture.run(), /已切换场景/);
+    assert.deepEqual(f.calls.lighting, [true]);
+    assert.equal(capture.frames.length, 1);
+    assert.equal(capture.resolved(), 0);
+    assert.equal(capture.discarded(), 1);
+  } finally { f.bridge.dispose(); }
 });
 
 test('imported polygons use one native add per page and then show by ID', async () => {
@@ -543,6 +677,7 @@ test('holes reach the SDK and terrain picking uses an even-odd path containing i
   f.bridge.showRegion(region);
   assert.equal(f.calls.polygons[0].coordinates.length, 2);
   assert.equal(JSON.stringify(region), original);
+  f.bridge.hideRegion(region.region_id);
   await f.events.onEvent({eventtype:'LeftMouseButtonClick',Type:'TileLayer',MouseClickPoint:[5,5,0]});
   assert.deepEqual(f.calls.clicked, []);
   await f.events.onEvent({eventtype:'LeftMouseButtonClick',Type:'TileLayer',MouseClickPoint:[1,1,0]});
@@ -631,7 +766,7 @@ test('SDK callback and document guards are restored on dispose, without overwrit
   assert.equal(newer.instance.onConnectionMessage, newerReceiver);
 });
 
-test('terrain events use visible region bounds and precise path hits, not foreign object IDs', async () => {
+test('terrain clicks prefer visible regions, then hidden polygons, never removed or foreign objects', async () => {
   const f = await fixture({ containsPoint:true });
   const region = f.createLiveRegion([[100,200,0],[110,200,0],[100,210,0]],1);
   f.bridge.showRegion(region);
@@ -643,9 +778,21 @@ test('terrain events use visible region bounds and precise path hits, not foreig
     await f.events.onEvent({...event,...changed});
   }
   assert.equal(f.calls.clicked.length,1);
+  const newer = {...region, region_id:'overlap'};
+  f.bridge.showRegion(newer);
+  f.bridge.hideRegion(newer.region_id);
+  await f.events.onEvent(event);
+  assert.equal(f.calls.clicked.at(-1),region.region_id);
+  await f.events.onEvent({...event, Type:'Polygon', Id:f.calls.polygons.at(-1).id});
+  assert.equal(f.calls.clicked.at(-1),region.region_id);
   f.bridge.hideRegion(region.region_id);
   await f.events.onEvent(event);
-  assert.equal(f.calls.clicked.length,1);
+  assert.equal(f.calls.clicked.at(-1),newer.region_id);
+  assert.deepEqual(f.calls.shown,[]);
+  f.bridge.removeRegion(newer.region_id);
+  f.bridge.removeRegion(region.region_id);
+  await f.events.onEvent(event);
+  assert.equal(f.calls.clicked.length,4);
   f.bridge.dispose();
 
   const outside = await fixture({containsPoint:false});

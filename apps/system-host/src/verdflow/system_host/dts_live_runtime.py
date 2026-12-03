@@ -339,11 +339,18 @@ def _execute_operation(
     )
     export = resolved.output.export
     xml_path = _materialize_export(host, export.export_id, export.output_artifact_id)
+    missing_role_names = ()
+    if not path_set and execution.configured_roles:
+        present = {role.role_key for role in host.store.list_point_set_roles(
+            prepared_run.generation.point_set.point_set_id
+        ) if role.point_count}
+        missing_role_names = tuple(name for key, name in execution.configured_roles if key not in present)
     delivery = port.request_delivery(
         operation_id=correlation.operation_id,
         generation_token=correlation.generation_token,
         export_id=export.export_id,
         xml_path=str(xml_path),
+        missing_role_names=missing_role_names,
     )
     receipt = _wait_for_delivery(
         port,

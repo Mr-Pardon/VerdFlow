@@ -183,9 +183,10 @@ export const nextActorCaptureTile = (capture_id: string, frame: ActorCaptureFram
   apiRequest<{ tile: ActorCaptureTile | null }>(
     `${actorCapturePath}/next`, { method: "POST", body: JSON.stringify({ capture_id, frame }) },
   );
-export const resolveActorCapture = (capture_id: string) =>
-  apiRequest<{ dataset_id: string | null; region_count: number }>(
-    `${actorCapturePath}/resolve`, { method: "POST", body: JSON.stringify({ capture_id }) },
+export type ActorReviewBatch = { start: number; points: [number, number][][] };
+export const resolveActorCapture = (capture_id: string, review?: { start: number; rejected: number[] }) =>
+  apiRequest<{ dataset_id: string | null; region_count: number } | { review: ActorReviewBatch }>(
+    `${actorCapturePath}/resolve`, { method: "POST", body: JSON.stringify({ capture_id, review }) },
   );
 export const actorCaptureFrameReady = (capture_id: string, frame: ActorCaptureFrame, tile: number) =>
   apiRequest<{ ready: boolean }>(

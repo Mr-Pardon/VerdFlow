@@ -72,6 +72,7 @@ const {
   currentStage,
   operationActive,
   stageLabel,
+  roleNotice,
   cancel,
   samplingFailures,
 } = session;
@@ -177,6 +178,9 @@ const startSelection = async () => {
       <Brush v-if="brushDirectionNotice === 'include'" :size="16" aria-hidden="true" />
       <Eraser v-else :size="16" aria-hidden="true" />
       {{ brushDirectionNotice === 'include' ? '已切换为刷选' : '已切换为刷除' }}
+    </div>
+    <div v-else-if="roleNotice" class="region-brush-notice-label role-notice">
+      <Sprout :size="16" aria-hidden="true" /><span>{{ roleNotice }}</span>
     </div>
   </div>
   <button

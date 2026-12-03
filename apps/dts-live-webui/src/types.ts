@@ -194,6 +194,7 @@ export interface SessionSnapshot {
   error: string | null;
   selection_regions: LiveRegion[];
   selection_paths?: LivePath[];
+  missing_role_names?: string[];
   sampling_failures?: { region_id?: string | null; path_id?: string | null; name: string; reason: string }[];
 }
 

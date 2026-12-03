@@ -418,6 +418,7 @@ class DtsLiveConnectorServer:
                                 with manager.working(session_id):
                                     result = owner._actor_captures.resolve(
                                         session_id, document.get("capture_id"), lambda: manager.drafts(session_id, token),
+                                        document.get("review"),
                                     )
                             elif target.path.endswith("/next"):
                                 result = {"tile": owner._actor_captures.next_tile(

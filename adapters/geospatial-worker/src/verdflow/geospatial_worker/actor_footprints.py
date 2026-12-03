@@ -47,6 +47,30 @@ class ActorFootprint:
     indices: tuple[int, ...]
     coordinates: tuple[tuple[float, float], ...]
     holes: tuple[tuple[tuple[float, float], ...], ...]
+    probes: tuple[tuple[float, float], ...] = ()
+
+
+def _ownership_points(part):
+    """Probe interior points on the final clipped polygon, in capture pixels."""
+    from shapely import clip_by_rect
+
+    center = part.representative_point()
+    yield center.x, center.y
+    if part.area * _SCALE**2 < 16:
+        return
+    x, y, X, Y = part.bounds
+    if X - x > Y - y:
+        third = (X - x) / 3
+        strips = ((x-1, y-1, x+third, Y+1), (X-third, y-1, X+1, Y+1))
+    else:
+        third = (Y - y) / 3
+        strips = ((x-1, y-1, X+1, y+third), (x-1, Y-third, X+1, Y+1))
+    for bounds in strips:
+        piece = clip_by_rect(part, *bounds)
+        if not piece.is_empty and piece.area > 0:
+            point = piece.representative_point()
+            if point.distance(center) > 1 and part.contains(point):
+                yield point.x, point.y
 
 
 def _pixels(path: Path):
@@ -352,7 +376,9 @@ class ActorFootprintTiles:
                     simplified = simplified.intersection(self._clip)
                 for part in _polygons(simplified):
                     if not part.is_empty and part.area > 0:
-                        regions.append(ActorFootprint((0,), ring(part.exterior), tuple(map(ring, part.interiors))))
+                        probes = tuple((self._x0 - r * _SCALE, self._y0 - c * _SCALE)
+                                       for c, r in _ownership_points(part))
+                        regions.append(ActorFootprint((0,), ring(part.exterior), tuple(map(ring, part.interiors)), probes))
             return regions, [], [] if regions else [0]
 
         reached = sorted(self._exact.reached, key=lambda part: (part.tile, part.geometry.bounds))

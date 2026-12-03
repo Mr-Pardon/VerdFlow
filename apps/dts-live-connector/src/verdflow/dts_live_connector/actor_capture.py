@@ -16,7 +16,9 @@ from uuid import uuid4
 from verdflow.dts_adapter import DtsLiveRegion, DtsLiveSelectionLimitError, LiveRegionDraftStore, normalize_live_regions
 
 if TYPE_CHECKING:
-    from verdflow.geospatial_worker import ActorFootprintTiles
+    from verdflow.geospatial_worker import ActorFootprint, ActorFootprintTiles
+
+_REVIEW_RAYS = 512
 
 
 class ActorCaptureError(ValueError):
@@ -49,6 +51,40 @@ class _Capture:
     current: dict | None = None
     cell: tuple[int, int] = (0, 0)
     ready: bool = False
+    candidates: list["ActorFootprint | None"] | None = None
+    review_start: int = 0
+    review_end: int = 0
+
+    def review_page(self, reply: object) -> dict | None:
+        candidates = self.candidates
+        assert candidates is not None
+        start, end = self.review_start, self.review_end
+        if end > start:
+            if not isinstance(reply, dict) or type(reply.get("start")) is not int or reply["start"] != start:
+                raise ActorCaptureError("构件归属复核批次无效。")
+            rejected = reply.get("rejected")
+            size = end - start
+            if (not isinstance(rejected, list) or len(rejected) > size
+                    or any(type(i) is not int or not 0 <= i < size for i in rejected)
+                    or len(set(rejected)) != len(rejected)):
+                raise ActorCaptureError("构件归属复核面索引无效。")
+            for offset in rejected:
+                candidates[start + offset] = None
+        if end == len(candidates):
+            return None
+        start = end
+        page, rays = [], 0
+        while end < len(candidates):
+            face = candidates[end]
+            if face is None or not 1 <= len(face.probes) <= 3:
+                raise ActorCaptureError("构件面复核点无效。")
+            if rays + len(face.probes) > _REVIEW_RAYS:
+                break
+            page.append(face.probes)
+            rays += len(face.probes)
+            end += 1
+        self.review_start, self.review_end = start, end
+        return {"start": start, "points": page}
 
 
 class ActorCaptures:
@@ -219,23 +255,35 @@ class ActorCaptures:
             capture.index += 1
             return True
 
-    def resolve(self, session: str, key: object, drafts: Callable[[], LiveRegionDraftStore]) -> dict:
+    def resolve(self, session: str, key: object, drafts: Callable[[], LiveRegionDraftStore], review: object = None) -> dict:
         from verdflow.geospatial_worker import ACTOR_CAPTURE_FRAMES
 
+        awaiting_review = False
         try:
             with self._active(session, key) as capture:
                 if capture.stage != len(ACTOR_CAPTURE_FRAMES):
                     raise ActorCaptureError("拾取出图尚未完成。")
-                results, clipped, missed = capture.grid.finish()
+                if capture.candidates is None:
+                    if review is not None:
+                        raise ActorCaptureError("无待复核的构件面。")
+                    results, clipped, missed = capture.grid.finish()
+                    if capture.scan is not None:
+                        if clipped:
+                            raise ActorCaptureError("构件轮廓超出 Explorer 提供的范围，未加入不完整的区域。")
+                        capture.candidates = results
                 if capture.scan is not None:
-                    if clipped:
-                        raise ActorCaptureError("构件轮廓超出 Explorer 提供的范围，未加入不完整的区域。")
-                    if not results:
+                    candidates = capture.candidates
+                    assert candidates is not None
+                    page = capture.review_page(review)
+                    if page is not None:
+                        awaiting_review = True
+                        return {"review": page}
+                    if not any(candidates):
                         return {"dataset_id": None, "region_count": 0}
 
                     def regions():
                         z = capture.points[0][2]
-                        for i, result in enumerate(results, 1):
+                        for i, result in enumerate((r for r in candidates if r is not None), 1):
                             ring = result.coordinates
                             bbox = (min(x for x, _ in ring), min(y for _, y in ring), z,
                                     max(x for x, _ in ring), max(y for _, y in ring), z)
@@ -265,7 +313,8 @@ class ActorCaptures:
         except (ValueError, ImportError) as error:
             raise ActorCaptureError("无法转换 DTS 拾取出图，请重试。") from error
         finally:
-            self.discard(session, key)
+            if not awaiting_review:
+                self.discard(session, key)
 
     def discard(self, session: str, key: object, *, idle_only: bool = False) -> None:
         with self._lock:

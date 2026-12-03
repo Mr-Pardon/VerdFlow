@@ -82,7 +82,7 @@ export function useRegionDrafts(context: {
 
   const selectFailedRegions = () => {
     if (selectionLocked.value) return;
-    for (const region of activeRegions.value) setRegionEnabled(region, failureByRegion.value.has(geometryId(region)));
+    void applySelection(activeRegions.value, region => failureByRegion.value.has(geometryId(region)));
     const first = samplingFailures.value[0];
     if (first) void revealRegion(selectionId(first));
   };
@@ -148,9 +148,33 @@ export function useRegionDrafts(context: {
     }, (id, enabled) => regionsById.value.get(id)?.enabled === !enabled, waitForBrushInput);
   const selectionLocked = computed(() => busy.value || actorPicking.phase.value !== "idle" || regionBrush.dragging.value);
 
+  type Draft = typeof regions.value[number];
+  const applySelection = async (items: Draft[], shouldEnable: (region: Draft) => boolean) => {
+    if (selectionLocked.value) return;
+    let restoring = 0;
+    let failures = 0;
+    try {
+      for (const region of items) {
+        if (stopped) break;
+        const enabled = shouldEnable(region);
+        setRegionEnabled(region, enabled);
+        if (!enabled || region.visible || geometryKind(region) !== "polygon") continue;
+        updatingRegionVisibility.value = true;
+        try {
+          const loading = showDraft(region);
+          if (loading) await loading;
+          region.visible = true;
+        } catch { failures++; }
+        if (++restoring % 20 === 0) await new Promise(resolve => window.setTimeout(resolve, 0));
+      }
+      if (failures && !stopped) errorMessage.value = `${failures} 个选区已勾选，但预览未能显示，可点击显示按钮重试。`;
+    } finally {
+      updatingRegionVisibility.value = false;
+    }
+  };
   const selectAllRegions = (invert = false) => {
     if (selectionLocked.value || drawing.value) return;
-    for (const region of activeRegions.value) setRegionEnabled(region, invert ? !region.enabled : true);
+    return applySelection(activeRegions.value, region => !invert || !region.enabled);
   };
 
   const requestClearRegions = () => {
@@ -384,7 +408,7 @@ export function useRegionDrafts(context: {
     selectionLocked,
     actorPicking,
     regionBrush,
-    setRegionEnabled,
+    setRegionEnabled: (region: Draft, enabled: boolean) => applySelection([region], () => enabled),
     enabledRegionCount,
     hasVisibleRegions,
     selectAllRegions,

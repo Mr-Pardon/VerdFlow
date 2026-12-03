@@ -63,6 +63,7 @@ class DtsLiveExecutionSnapshot:
     random_seed: int | None = None
     generation_args: dict[str, Any] | None = None
     input_geometry: str = "polygon"
+    configured_roles: tuple[tuple[str, str], ...] = ()
 
     def validate(self) -> None:
         if self.input_geometry not in {"polygon", "polyline"}:
@@ -243,6 +244,7 @@ class DtsLiveSessionSnapshot:
     selection_regions: tuple[DtsLiveRegion, ...] = ()
     sampling_failures: tuple[DtsLiveRegionFailure, ...] = ()
     selection_paths: tuple[DtsLivePath, ...] = ()
+    missing_role_names: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -264,6 +266,7 @@ class _Operation:
     delivery_claimed: bool = False
     elevation_chunks: dict[int, tuple[float, float, float]] = field(default_factory=dict)
     sampling_failures: tuple[DtsLiveRegionFailure, ...] = ()
+    missing_role_names: tuple[str, ...] = ()
 
 
 class DtsLiveSession:
@@ -635,6 +638,7 @@ class DtsLiveSession:
         generation_token: int,
         export_id: str,
         xml_path: str,
+        missing_role_names: tuple[str, ...] = (),
     ) -> DtsLiveCommand:
         export = _text(export_id, "export_id")
         path = _text(xml_path, "xml_path")
@@ -643,6 +647,7 @@ class DtsLiveSession:
             if operation.stage is not DtsLiveOperationStage.ELEVATION_READY:
                 raise ValueError("DTS Live operation is not ready for delivery")
             operation.export_id = export
+            operation.missing_role_names = missing_role_names
             operation.stage = DtsLiveOperationStage.DELIVERY_PENDING
             command = self._queue(
                 operation,
@@ -815,6 +820,11 @@ class DtsLiveSession:
                     else ()
                 ),
                 sampling_failures=operation.sampling_failures if operation else (),
+                missing_role_names=(
+                    operation.missing_role_names
+                    if operation and operation.stage is DtsLiveOperationStage.COMPLETED
+                    and not operation.sampling_failures else ()
+                ),
                 selection_paths=(
                     operation.selection.paths
                     if operation and operation.selection

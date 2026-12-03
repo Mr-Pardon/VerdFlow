@@ -112,6 +112,12 @@ class DtsLiveVerticalRuntimeTests(unittest.TestCase):
     def test_single_region_runs_through_export_and_delivery(self) -> None:
         self._run_regions(multi=False)
 
+    def test_small_region_reports_missing_enabled_roles_after_delivery(self) -> None:
+        self._run_regions(multi=False, small=True)
+
+    def test_role_present_in_larger_region_is_not_reported_for_the_smaller_region(self) -> None:
+        self._run_regions(multi=True, small=True)
+
     def test_paired_open_paths_use_shared_generation_assignment_elevation_and_xml(
         self,
     ) -> None:
@@ -186,6 +192,7 @@ class DtsLiveVerticalRuntimeTests(unittest.TestCase):
         path_input: bool = False,
         overlapping: bool = False,
         stored: bool = False,
+        small: bool = False,
     ) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -238,6 +245,7 @@ class DtsLiveVerticalRuntimeTests(unittest.TestCase):
                     dataset, count = drafts.register(normalize_live_regions(rows))
                     return [{"dataset_id": dataset, "start": 0, "count": count}]
 
+                side = 3.5 if small else 100.0
                 selection_command = manager.begin_selection(
                     bootstrap.connector_session_id,
                     grant.access_token,
@@ -253,9 +261,9 @@ class DtsLiveVerticalRuntimeTests(unittest.TestCase):
                                 "name": "Area A",
                                 "coordinates": [
                                     [0, 0, 0],
-                                    [100, 0, 0],
-                                    [100, 100, 0],
-                                    [0, 100, 0],
+                                    [side, 0, 0],
+                                    [side, side, 0],
+                                    [0, side, 0],
                                 ],
                                 "holes": (
                                     [
@@ -308,9 +316,9 @@ class DtsLiveVerticalRuntimeTests(unittest.TestCase):
                     selection_command.correlation,
                     [
                         [0.0, 0.0, 0.0],
-                        [100.0, 0.0, 0.0],
-                        [100.0, 100.0, 0.0],
-                        [0.0, 100.0, 0.0],
+                        [side, 0.0, 0.0],
+                        [side, side, 0.0],
+                        [0.0, side, 0.0],
                     ],
                 )
                 system.submit_dts_live_selection(selection)
@@ -354,7 +362,12 @@ class DtsLiveVerticalRuntimeTests(unittest.TestCase):
                                 continue
                             lines = command.payload["lines"]
                             batches = command.payload["batches"]
-                            self.assertEqual(len(batches), 2 if multi else 1)
+                            if multi and small:
+                                counts = {batch["region_id"]: batch["count"] for batch in batches}
+                                self.assertLess(counts.get("a", 0), 3)
+                                self.assertGreater(counts["b"], 3)
+                            else:
+                                self.assertEqual(len(batches), 2 if multi else 1)
                             self.assertEqual(sum(batch["count"] for batch in batches), len(lines))
                             if path_input:
                                 expected_xml_count = len(lines) * 2
@@ -552,6 +565,11 @@ class DtsLiveVerticalRuntimeTests(unittest.TestCase):
                     return
                 self.assertIsNotNone(export_id, manager.snapshot(bootstrap.connector_session_id, grant.access_token))
                 self.assertEqual(elevation_count, 1)
+                result = manager.snapshot(bootstrap.connector_session_id, grant.access_token)
+                if small and not multi:
+                    self.assertEqual(result.missing_role_names, ("中等冠幅点缀", "常绿对比点景"))
+                else:
+                    self.assertEqual(result.missing_role_names, ())
                 self.assertEqual(
                     manager.snapshot(
                         bootstrap.connector_session_id,

@@ -8,6 +8,10 @@ export type DtsApi = UnknownRecord & {
   settings?: {
     setMousePickMask: (mask: number) => unknown;
   };
+  weather?: {
+    getParams?: (callback?: (value: unknown) => void) => unknown;
+    setDarkMode?: (enabled: boolean, callback?: (value: unknown) => void) => unknown;
+  };
   coord?: {
     screen2World?: (x: number, y: number, callback?: (value: unknown) => void) => unknown;
   };
@@ -75,7 +79,7 @@ export interface PendingSdkRequest {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timeout: number;
-  kind: "sampling" | "actor" | "brush";
+  kind: "sampling" | "actor" | "actor-query" | "brush";
 }
 
 export interface DtsSdkCallbacks {

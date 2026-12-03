@@ -39,7 +39,7 @@ function fixture() {
     cancelPendingCommands() { return calls.cancelWarning ?? null; }
   }
   const load = createModuleLoader({
-    window: { setInterval: callback => { intervals.set(++interval, callback); return interval; }, clearInterval: id => intervals.delete(id), setTimeout },
+    window: { setInterval: callback => { intervals.set(++interval, callback); return interval; }, clearInterval: id => intervals.delete(id), setTimeout, clearTimeout },
     document: { visibilityState: 'visible' },
     crypto: webcrypto,
     localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) },
@@ -347,6 +347,30 @@ test('Opening the mapping panel does not download a full catalog', async () => {
   await f.model.openMapping();
   assert.equal(f.model.mappingOpen.value, true);
   assert.equal(f.model.mappingError.value, null);
+});
+
+test('missing roles are announced only once per successful operation, not on failure or partial delivery', async () => {
+  const f = fixture();
+  const { useLiveSession } = f.load(path.join(__dirname, '../src/features/useLiveSession.ts'));
+  let completed = 0;
+  const session = useLiveSession(f.state.errorMessage, { onCompleted: () => completed++ });
+  let current = {operation_id:'one', generation_token:1, stage:'delivery_pending', missing_role_names:['主景']};
+  f.api.sessionSnapshot = async () => ({...current});
+  try {
+    await session.refreshSnapshot();
+    assert.equal(session.roleNotice.value, '');
+    current.stage = 'completed';
+    await Promise.all([session.refreshSnapshot(), session.refreshSnapshot()]);
+    assert.equal(completed, 1);
+    assert.match(session.roleNotice.value, /未生成：主景/);
+    current = {...current, generation_token:2, sampling_failures:[{region_id:'b'}]};
+    await session.refreshSnapshot();
+    assert.equal(completed, 2);
+    assert.equal(session.roleNotice.value, '');
+    current = {...current, stage:'failed', generation_token:3, sampling_failures:[]};
+    await session.refreshSnapshot();
+    assert.equal(session.roleNotice.value, '');
+  } finally { f.disposed.forEach(dispose => dispose()); }
 });
 
 test('Session disposal discards a late polled command and clears owned intervals', async () => {

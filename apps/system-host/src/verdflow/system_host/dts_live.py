@@ -121,6 +121,11 @@ def freeze_dts_live_execution(
         asset_source_hash = catalog_info.semantic_hash
     snapshot = DtsLiveExecutionSnapshot(
         input_geometry=strategy_input_kind(package.strategy),
+        configured_roles=tuple(
+            (role["role_key"], role.get("display_name") or role["role_key"])
+            for role in package.strategy["roles"]
+            if role["role_key"] in effective["assignments"]
+        ),
         strategy_package_hash=package.package_hash,
         strategy_id=package.package_id,
         strategy_version=package.package_version,

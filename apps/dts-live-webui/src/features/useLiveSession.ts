@@ -37,6 +37,14 @@ export function useLiveSession(errorMessage: Ref<string | null>, callbacks: Sess
   let stopped = false;
 
   let snapshotTimer: number | undefined;
+  let noticeTimer: number | undefined;
+  let requestedRefresh = 0;
+  let appliedRefresh = 0;
+  const roleNotice = ref("");
+  const clearRoleNotice = () => {
+    window.clearTimeout(noticeTimer);
+    roleNotice.value = "";
+  };
 
   const currentStage = computed(() => snapshot.value?.stage ?? null);
 
@@ -80,17 +88,28 @@ export function useLiveSession(errorMessage: Ref<string | null>, callbacks: Sess
   const refreshSnapshot = async () => {
     if (stopped) return;
     try {
-      const previous = snapshot.value;
+      const sequence = ++requestedRefresh;
       const refreshed = await sessionSnapshot();
-      if (stopped) return;
+      if (stopped || sequence < appliedRefresh) return;
+      appliedRefresh = sequence;
+      const previous = snapshot.value;
       snapshot.value = refreshed;
       if (refreshed.error && (refreshed.error !== previous?.error ||
           refreshed.operation_id !== previous?.operation_id ||
           refreshed.generation_token !== previous?.generation_token)) {
         errorMessage.value = refreshed.error;
       }
-      if (snapshot.value.stage === "completed" && previous?.stage !== "completed") {
+      const newOperation = previous?.operation_id !== refreshed.operation_id ||
+        previous?.generation_token !== refreshed.generation_token;
+      if (newOperation) clearRoleNotice();
+      if (refreshed.stage === "completed" && (previous?.stage !== "completed" || newOperation)) {
         callbacks.onCompleted();
+        const names = refreshed.missing_role_names;
+        if (names?.length && !refreshed.sampling_failures?.length) {
+          const roles = names.slice(0, 3).join("、") + (names.length > 3 ? `等 ${names.length} 个角色` : "");
+          roleNotice.value = `本次选区未生成：${roles}。可尝试扩大选区或调小种植间距。`;
+          noticeTimer = window.setTimeout(clearRoleNotice, 5000);
+        }
       }
       if (["cancelled", "superseded", "failed"].includes(snapshot.value.stage ?? "")) sdk.cancelPendingCommands();
     } catch (error) {
@@ -180,6 +199,7 @@ export function useLiveSession(errorMessage: Ref<string | null>, callbacks: Sess
   const startSelection = async (configuration: SelectionConfiguration, regions: LiveGeometry[]) => {
     if (operationActive.value || submitting.value) return;
     submitting.value = true;
+    clearRoleNotice();
     errorMessage.value = null;
     samplingActivity.value = "";
     try {
@@ -200,6 +220,7 @@ export function useLiveSession(errorMessage: Ref<string | null>, callbacks: Sess
   });
   onBeforeUnmount(() => {
     stopped = true;
+    clearRoleNotice();
     sdk.dispose();
     if (snapshotTimer) window.clearInterval(snapshotTimer);
   });
@@ -216,6 +237,7 @@ export function useLiveSession(errorMessage: Ref<string | null>, callbacks: Sess
     currentStage,
     operationActive,
     stageLabel,
+    roleNotice,
     samplingFailures,
     cancel,
     refreshSnapshot,

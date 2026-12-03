@@ -186,7 +186,9 @@ class DtsLiveSessionTests(unittest.TestCase):
             generation_token=selection.correlation.generation_token,
             export_id="export_current",
             xml_path=r"D:\runtime\current.xml",
+            missing_role_names=("Accent",),
         )
+        self.assertEqual(session.snapshot().missing_role_names, ())
         with self.assertRaisesRegex(ValueError, "differs"):
             session.accept_delivery(
                 delivery_command.correlation,
@@ -199,6 +201,7 @@ class DtsLiveSessionTests(unittest.TestCase):
             succeeded=True,
         )
         self.assertTrue(receipt.succeeded)
+        self.assertEqual(session.snapshot().missing_role_names, ("Accent",))
         self.assertEqual(
             session.wait_for_delivery(
                 delivery_command.correlation,
